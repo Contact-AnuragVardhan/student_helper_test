@@ -1,83 +1,79 @@
-"""
-Send plain text via WhatsApp Cloud API (synchronous).
-"""
-
-import os
-from typing import Any
+import json
+from typing import Any, Dict
 
 import httpx
 
 import config
 
-# Graph API version for https://graph.facebook.com/{version}/{phone-number-id}/messages
-_WHATSAPP_API_VERSION = os.environ.get("WHATSAPP_API_VERSION", "v21.0")
-_GRAPH_BASE = os.environ.get("WHATSAPP_GRAPH_BASE", "https://graph.facebook.com").rstrip(
-    "/"
-)
-_MAX_BODY = 4096
+
+class WhatsAppClientError(Exception):
+    pass
 
 
-class WhatsAppConfigurationError(RuntimeError):
-    """WHATSAPP_TOKEN or PHONE_NUMBER_ID is missing."""
-
-
-class WhatsAppSendError(RuntimeError):
-    """The Cloud API returned an error or the request failed."""
-
-
-def send_text_message(to: str, text: str) -> dict[str, Any]:
+def send_text_message(to: str, text: str) -> Dict[str, Any]:
     """
-    Send a text message to one recipient.
-
-    `to` should be the WhatsApp-enabled phone in international format (digits,
-    often without a leading +, as required by Meta).
-
-    Returns the JSON object from a successful API response.
-    Raises WhatsAppConfigurationError or WhatsAppSendError on failure.
+    Sends a plain text WhatsApp message via WhatsApp Cloud API.
+    Returns the API JSON response.
     """
-    token = (config.WHATSAPP_TOKEN or "").strip()
-    phone_id = (config.PHONE_NUMBER_ID or "").strip()
-    if not token or not phone_id:
-        raise WhatsAppConfigurationError(
-            "WHATSAPP_TOKEN and PHONE_NUMBER_ID must be set to send messages."
-        )
+    if not config.WHATSAPP_TOKEN:
+        raise WhatsAppClientError("WHATSAPP_TOKEN is not set.")
+    if not config.PHONE_NUMBER_ID:
+        raise WhatsAppClientError("PHONE_NUMBER_ID is not set.")
 
-    recipient = (to or "").strip()
-    if not recipient:
-        raise WhatsAppSendError("Recipient phone number is empty.")
+    to_s = str(to or "").strip()
+    text_s = str(text or "").strip()
+    if not to_s:
+        raise WhatsAppClientError("'to' is required.")
+    if not text_s:
+        raise WhatsAppClientError("'text' is required.")
 
-    body = (text or "")[:_MAX_BODY]
+    url = _messages_url(config.PHONE_NUMBER_ID)
+    headers = {"Authorization": f"Bearer {config.WHATSAPP_TOKEN}", "Content-Type": "application/json"}
 
-    url = f"{_GRAPH_BASE}/{_WHATSAPP_API_VERSION}/{phone_id}/messages"
-    headers = {
-        "Authorization": f"Bearer {token}",
-        "Content-Type": "application/json",
-    }
-    payload: dict[str, Any] = {
+    payload = {
         "messaging_product": "whatsapp",
-        "recipient_type": "individual",
-        "to": recipient,
+        "to": to_s,
         "type": "text",
-        "text": {"preview_url": False, "body": body},
+        "text": {"body": text_s},
     }
 
     try:
-        with httpx.Client(timeout=30.0) as client:
-            r = client.post(url, headers=headers, json=payload)
-    except httpx.RequestError as exc:
-        raise WhatsAppSendError(f"WhatsApp request failed: {exc}") from exc
+        with httpx.Client(timeout=httpx.Timeout(30.0)) as client:
+            resp = client.post(url, headers=headers, json=payload)
+    except httpx.TimeoutException as e:
+        raise WhatsAppClientError("WhatsApp send timed out.") from e
+    except httpx.HTTPError as e:
+        raise WhatsAppClientError(f"WhatsApp send failed: {str(e)}") from e
 
-    if r.status_code != 200:
-        snippet = (r.text or "")[:800]
-        raise WhatsAppSendError(f"WhatsApp HTTP {r.status_code}: {snippet}")
+    if resp.status_code >= 400:
+        raise WhatsAppClientError(f"WhatsApp API error ({resp.status_code}): {_safe_error_detail(resp)}")
 
     try:
-        data = r.json()
-    except ValueError as exc:
-        raise WhatsAppSendError("WhatsApp returned non-JSON body.") from exc
+        data = resp.json()
+        if not isinstance(data, dict):
+            return {"raw": data}
+        return data
+    except json.JSONDecodeError:
+        return {"raw_text": resp.text}
 
-    if isinstance(data, dict) and data.get("error"):
-        err = data["error"]
-        raise WhatsAppSendError(f"WhatsApp API error: {err}")
 
-    return data if isinstance(data, dict) else {}
+def _messages_url(phone_number_id: str) -> str:
+    # Keep version configurable via env without changing config.py.
+    api_version = (config.__dict__.get("WHATSAPP_API_VERSION") or "").strip()
+    if not api_version:
+        api_version = "v20.0"
+    return f"https://graph.facebook.com/{api_version}/{phone_number_id}/messages"
+
+
+def _safe_error_detail(resp: httpx.Response) -> str:
+    try:
+        data = resp.json()
+        if isinstance(data, dict):
+            err = data.get("error")
+            if isinstance(err, dict) and isinstance(err.get("message"), str):
+                return err["message"]
+            return json.dumps(data)[:500]
+        return str(data)[:500]
+    except Exception:
+        return (resp.text or "").strip()[:500] or "Unknown error"
+

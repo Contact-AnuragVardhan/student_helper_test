@@ -1,48 +1,70 @@
-"""
-In-memory session state keyed by phone number; optional JSON persistence under data/sessions/.
-"""
-
 import json
-import os
+from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Dict
 
 from config import SESSIONS_DIR
 
-_sessions: dict[str, dict[str, Any]] = {}
 
-# Set SESSION_PERSISTENCE=false to disable writing session files (memory only after load).
-_PERSIST = os.environ.get("SESSION_PERSISTENCE", "true").lower() in (
-    "1",
-    "true",
-    "yes",
-    "",
-)
+class SessionManagerError(Exception):
+    pass
 
 
-def _normalize_student_id(phone: str) -> str:
-    return (phone or "").strip()
+_SESSIONS: Dict[str, Dict[str, Any]] = {}
 
 
-def _now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
+def load_session(student_id: str) -> Dict[str, Any]:
+    """
+    Load a session from memory if present, otherwise from disk if available,
+    otherwise create a new default session.
+    """
+    sid = str(student_id).strip()
+    if not sid:
+        raise SessionManagerError("student_id is required.")
+
+    if sid in _SESSIONS:
+        return _SESSIONS[sid]
+
+    session = _load_session_from_disk(sid) or _default_session(sid)
+    _SESSIONS[sid] = session
+    return session
 
 
-def _file_safe_suffix(student_id: str) -> str:
-    return "".join(ch if ch.isalnum() else "_" for ch in student_id)
+def save_session(student_id: str, session_data: Dict[str, Any]) -> None:
+    sid = str(student_id).strip()
+    if not sid:
+        raise SessionManagerError("student_id is required.")
+    if not isinstance(session_data, dict):
+        raise SessionManagerError("session_data must be a dict.")
+
+    session = deepcopy(session_data)
+    session["student_id"] = sid
+    session["updated_at"] = _now_iso()
+    if not session.get("started_at"):
+        session["started_at"] = _now_iso()
+
+    _SESSIONS[sid] = session
+    _save_session_to_disk(sid, session)
 
 
-def _session_path(student_id: str) -> Path:
-    return SESSIONS_DIR / f"session_{_file_safe_suffix(student_id)}.json"
+def reset_session(student_id: str) -> Dict[str, Any]:
+    sid = str(student_id).strip()
+    if not sid:
+        raise SessionManagerError("student_id is required.")
+
+    session = _default_session(sid)
+    _SESSIONS[sid] = session
+    _save_session_to_disk(sid, session)
+    return session
 
 
-def _default_session(student_id: str) -> dict[str, Any]:
+def _default_session(student_id: str) -> Dict[str, Any]:
     now = _now_iso()
     return {
         "student_id": student_id,
-        "current_lesson_id": "",
-        "current_lesson_file": "",
+        "current_lesson_id": None,
+        "current_lesson_file": None,
         "difficulty": "normal",
         "menu_state": "main_menu",
         "awaiting_lesson_selection": False,
@@ -55,84 +77,52 @@ def _default_session(student_id: str) -> dict[str, Any]:
     }
 
 
-def _merge_with_defaults(student_id: str, data: Any) -> dict[str, Any]:
-    if not isinstance(data, dict):
-        return _default_session(student_id)
-    base = _default_session(student_id)
-    for key in base:
-        if key in data:
-            base[key] = data[key]
-    if not isinstance(base.get("last_generated_questions"), list):
-        base["last_generated_questions"] = []
-    base["student_id"] = student_id
-    if not base.get("started_at"):
-        base["started_at"] = _now_iso()
-    base["updated_at"] = base.get("updated_at") or _now_iso()
-    return base
+def _session_file_path(student_id: str) -> Path:
+    safe = _sanitize_student_id(student_id)
+    return Path(SESSIONS_DIR) / f"session_{safe}.json"
 
 
-def _load_from_disk(student_id: str) -> dict[str, Any] | None:
-    path = _session_path(student_id)
-    if not path.is_file():
+def _load_session_from_disk(student_id: str) -> Dict[str, Any] | None:
+    path = _session_file_path(student_id)
+    if not path.exists():
         return None
     try:
-        with path.open(encoding="utf-8") as f:
-            raw = json.load(f)
-    except (OSError, json.JSONDecodeError):
+        raw = path.read_text(encoding="utf-8")
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            return None
+        data["student_id"] = student_id
+        # Ensure required keys exist (non-destructive defaults).
+        defaults = _default_session(student_id)
+        for k, v in defaults.items():
+            data.setdefault(k, v)
+        return data
+    except Exception:
         return None
-    return _merge_with_defaults(student_id, raw)
 
 
-def _persist(student_id: str, session_data: dict[str, Any]) -> None:
-    if not _PERSIST:
-        return
+def _save_session_to_disk(student_id: str, session: Dict[str, Any]) -> None:
+    path = _session_file_path(student_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
     try:
-        SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
-        path = _session_path(student_id)
-        with path.open("w", encoding="utf-8") as f:
-            json.dump(session_data, f, ensure_ascii=False, indent=2)
-    except OSError:
-        pass
+        path.write_text(json.dumps(session, ensure_ascii=False, indent=2), encoding="utf-8")
+    except OSError as e:
+        raise SessionManagerError(f"Could not save session: {str(e)}") from e
 
 
-def load_session(student_id: str) -> dict[str, Any]:
+def _sanitize_student_id(student_id: str) -> str:
     """
-    Return session dict for this phone number (authoritative in-memory copy).
-    Loads from disk on first access if present.
+    Keep filenames safe and stable.
+    Example: +14155550123 -> 14155550123
     """
-    sid = _normalize_student_id(student_id)
-    if not sid:
-        return _default_session("")
-
-    if sid not in _sessions:
-        loaded = _load_from_disk(sid)
-        _sessions[sid] = loaded if loaded is not None else _default_session(sid)
-
-    return _sessions[sid]
+    s = str(student_id)
+    out = []
+    for ch in s:
+        if ch.isdigit():
+            out.append(ch)
+    return "".join(out) or "unknown"
 
 
-def save_session(student_id: str, session_data: dict[str, Any]) -> None:
-    """Merge keys into the session, refresh updated_at, persist if enabled."""
-    sid = _normalize_student_id(student_id)
-    if not sid:
-        return
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
 
-    current = dict(load_session(sid))
-    current.update(session_data)
-    current["student_id"] = sid
-    current["updated_at"] = _now_iso()
-
-    _sessions[sid] = current
-    _persist(sid, current)
-
-
-def reset_session(student_id: str) -> dict[str, Any]:
-    """Clear session to defaults and overwrite persisted file when enabled."""
-    sid = _normalize_student_id(student_id)
-    if not sid:
-        return _default_session("")
-
-    fresh = _default_session(sid)
-    _sessions[sid] = fresh
-    _persist(sid, fresh)
-    return fresh

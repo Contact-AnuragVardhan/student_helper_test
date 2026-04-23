@@ -1,308 +1,232 @@
-"""
-Deterministic per-student progress metrics stored as JSON under data/student_progress/.
-"""
-
 import json
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Dict, List
 
 from config import STUDENT_PROGRESS_DIR
 
-_progress_cache: dict[str, dict[str, Any]] = {}
+
+class ProgressTrackerError(Exception):
+    pass
 
 
-def _normalize_student_id(phone: str) -> str:
-    return (phone or "").strip()
-
-
-def _file_safe_suffix(student_id: str) -> str:
-    return "".join(ch if ch.isalnum() else "_" for ch in student_id)
-
-
-def _progress_path(student_id: str) -> Path:
-    return STUDENT_PROGRESS_DIR / f"student_{_file_safe_suffix(student_id)}.json"
-
-
-def _now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
-
-
-def _default_progress(student_id: str) -> dict[str, Any]:
-    return {
-        "student_id": student_id,
-        "lessons": {},
-        "updated_at": _now_iso(),
-    }
-
-
-def _merge_progress(student_id: str, data: Any) -> dict[str, Any]:
-    if not isinstance(data, dict):
-        return _default_progress(student_id)
-    base = _default_progress(student_id)
-    base["student_id"] = student_id
-    if isinstance(data.get("lessons"), dict):
-        base["lessons"] = data["lessons"]
-    base["updated_at"] = data.get("updated_at") or _now_iso()
-    return base
-
-
-def _load_from_disk(student_id: str) -> dict[str, Any] | None:
-    path = _progress_path(student_id)
-    if not path.is_file():
-        return None
-    try:
-        with path.open(encoding="utf-8") as f:
-            raw = json.load(f)
-    except (OSError, json.JSONDecodeError):
-        return None
-    return _merge_progress(student_id, raw)
-
-
-def _persist(student_id: str, progress_data: dict[str, Any]) -> None:
-    try:
-        STUDENT_PROGRESS_DIR.mkdir(parents=True, exist_ok=True)
-        path = _progress_path(student_id)
-        with path.open("w", encoding="utf-8") as f:
-            json.dump(progress_data, f, ensure_ascii=False, indent=2)
-    except OSError:
-        pass
-
-
-def load_progress(student_id: str) -> dict[str, Any]:
-    """Full progress document for the student."""
-    sid = _normalize_student_id(student_id)
+def load_progress(student_id: str) -> Dict[str, Any]:
+    sid = str(student_id).strip()
     if not sid:
-        return _default_progress("")
+        raise ProgressTrackerError("student_id is required.")
 
-    if sid not in _progress_cache:
-        loaded = _load_from_disk(sid)
-        _progress_cache[sid] = loaded if loaded is not None else _default_progress(sid)
+    path = _progress_file_path(sid)
+    if not path.exists():
+        return _default_progress(sid)
 
-    return _progress_cache[sid]
+    try:
+        raw = path.read_text(encoding="utf-8")
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            return _default_progress(sid)
+        data["student_id"] = sid
+        data.setdefault("lessons", {})
+        data.setdefault("updated_at", _now_iso())
+        return data
+    except Exception:
+        return _default_progress(sid)
 
 
-def save_progress(student_id: str, progress_data: dict[str, Any]) -> None:
-    """Persist merged progress document and refresh the in-memory cache."""
-    sid = _normalize_student_id(student_id)
+def save_progress(student_id: str, progress_data: Dict[str, Any]) -> None:
+    sid = str(student_id).strip()
     if not sid:
-        return
+        raise ProgressTrackerError("student_id is required.")
+    if not isinstance(progress_data, dict):
+        raise ProgressTrackerError("progress_data must be a dict.")
 
-    prior = dict(load_progress(sid))
-    prior.update(progress_data)
-    prior["student_id"] = sid
-    prior["updated_at"] = _now_iso()
-    if not isinstance(prior.get("lessons"), dict):
-        prior["lessons"] = {}
+    data = dict(progress_data)
+    data["student_id"] = sid
+    data.setdefault("lessons", {})
+    data["updated_at"] = _now_iso()
+    if not data.get("created_at"):
+        data["created_at"] = _now_iso()
 
-    _progress_cache[sid] = prior
-    _persist(sid, prior)
-
-
-def _empty_lesson_stats() -> dict[str, Any]:
-    return {
-        "attempted": 0,
-        "correct": 0,
-        "by_concept": {},
-        "recent_mistakes": [],
-        "last_difficulty": "normal",
-        "last_practiced_at": "",
-    }
-
-
-def _ensure_lesson(progress: dict[str, Any], lesson_id: str) -> dict[str, Any]:
-    lessons = progress.setdefault("lessons", {})
-    if lesson_id not in lessons or not isinstance(lessons[lesson_id], dict):
-        lessons[lesson_id] = _empty_lesson_stats()
-    return lessons[lesson_id]
-
-
-def _bump_concept(
-    by_concept: dict[str, Any], concept: str, is_correct: bool
-) -> None:
-    key = concept.strip() or "general"
-    row = by_concept.get(key)
-    if not isinstance(row, dict):
-        row = {"attempted": 0, "correct": 0}
-    row["attempted"] = int(row.get("attempted", 0)) + 1
-    if is_correct:
-        row["correct"] = int(row.get("correct", 0)) + 1
-    by_concept[key] = row
+    path = _progress_file_path(sid)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    except OSError as e:
+        raise ProgressTrackerError(f"Could not save progress: {str(e)}") from e
 
 
 def update_progress(
     student_id: str,
     lesson_id: str,
-    evaluation_results: dict[str, Any],
+    evaluation_results: Dict[str, Any],
     difficulty: str,
-) -> dict[str, Any]:
+) -> Dict[str, Any]:
     """
-    Merge one evaluation payload (validated answer evaluation schema) into stored metrics.
-    Returns updated lesson-level stats for that lesson_id.
+    Update deterministic progress metrics from an evaluation response.
+    evaluation_results is expected to be the 'evaluation' dict returned by llm_helper.evaluate_answers.
     """
-    sid = _normalize_student_id(student_id)
-    lid = (lesson_id or "").strip()
+    sid = str(student_id).strip()
+    lid = str(lesson_id).strip()
     if not sid or not lid:
-        return _empty_lesson_stats()
+        raise ProgressTrackerError("student_id and lesson_id are required.")
 
-    progress = dict(load_progress(sid))
-    lesson_stats = _ensure_lesson(progress, lid)
-    results = evaluation_results.get("results")
+    progress = load_progress(sid)
+    lessons = progress.setdefault("lessons", {})
+    lesson_progress = lessons.setdefault(lid, _default_lesson_progress())
+
+    results = evaluation_results.get("results") if isinstance(evaluation_results, dict) else None
     if not isinstance(results, list):
-        results = []
+        raise ProgressTrackerError("evaluation_results.results must be a list.")
+
+    attempted_inc = 0
+    correct_inc = 0
 
     for r in results:
         if not isinstance(r, dict):
             continue
-        is_correct = bool(r.get("is_correct"))
-        concept = str(r.get("concept") or "general")
-        lesson_stats["attempted"] = int(lesson_stats.get("attempted", 0)) + 1
+        attempted_inc += 1
+        is_correct = r.get("is_correct") is True
         if is_correct:
-            lesson_stats["correct"] = int(lesson_stats.get("correct", 0)) + 1
-        bc = lesson_stats.setdefault("by_concept", {})
-        if not isinstance(bc, dict):
-            bc = {}
-            lesson_stats["by_concept"] = bc
-        _bump_concept(bc, concept, is_correct)
-        if not is_correct:
-            mistakes = lesson_stats.setdefault("recent_mistakes", [])
-            if not isinstance(mistakes, list):
-                mistakes = []
-                lesson_stats["recent_mistakes"] = mistakes
-            mistakes.append(
-                {
-                    "concept": concept.strip(),
-                    "question_id": str(r.get("question_id") or ""),
-                    "at": _now_iso(),
-                }
-            )
-            if len(mistakes) > 10:
-                mistakes[:] = mistakes[-10:]
+            correct_inc += 1
 
-    lesson_stats["last_difficulty"] = difficulty or lesson_stats.get(
-        "last_difficulty", "normal"
-    )
-    lesson_stats["last_practiced_at"] = _now_iso()
+        concept = r.get("concept")
+        concept_name = str(concept).strip() if isinstance(concept, str) else ""
+        if concept_name:
+            _update_concept_stats(lesson_progress, concept_name, is_correct)
 
-    progress["lessons"][lid] = lesson_stats
+        if r.get("needs_followup") is True and concept_name:
+            _append_recent_mistake(lesson_progress, concept_name)
+
+    lesson_progress["attempted"] = int(lesson_progress.get("attempted", 0)) + attempted_inc
+    lesson_progress["correct"] = int(lesson_progress.get("correct", 0)) + correct_inc
+    lesson_progress["difficulty"] = str(difficulty or lesson_progress.get("difficulty") or "normal")
+    lesson_progress["last_practiced_at"] = _now_iso()
+
+    attempted = int(lesson_progress.get("attempted", 0))
+    correct = int(lesson_progress.get("correct", 0))
+    lesson_progress["accuracy"] = (correct / attempted) if attempted > 0 else 0.0
+
     save_progress(sid, progress)
-    return dict(lesson_stats)
+    return progress
 
 
-def get_progress_summary_data(student_id: str, lesson_id: str) -> dict[str, Any]:
+def get_progress_summary_data(student_id: str, lesson_id: str) -> Dict[str, Any]:
     """
-    Deterministic numbers for llm_helper.generate_progress_summary (and routers).
-    If lesson_id is blank, aggregates across all lessons for this student.
+    Returns structured deterministic progress data for feeding into the LLM for wording.
     """
-    sid = _normalize_student_id(student_id)
-    if not sid:
-        return {
-            "lesson_id": "",
-            "attempted": 0,
-            "correct": 0,
-            "accuracy": 0.0,
-            "by_concept": {},
-            "recent_mistakes": [],
-            "last_difficulty": "normal",
-            "last_practiced_at": "",
-            "weakness_concepts": [],
-        }
+    progress = load_progress(student_id)
+    lessons = progress.get("lessons", {}) if isinstance(progress, dict) else {}
+    lesson = lessons.get(lesson_id, {}) if isinstance(lessons, dict) else {}
+    if not isinstance(lesson, dict):
+        lesson = {}
 
-    progress = load_progress(sid)
-    lessons = progress.get("lessons")
-    if not isinstance(lessons, dict):
-        lessons = {}
+    concept_stats = lesson.get("concept_stats", {})
+    strengths, weaknesses = _derive_strengths_weaknesses(concept_stats)
 
-    lid = (lesson_id or "").strip()
-    if lid:
-        stats = lessons.get(lid)
+    return {
+        "student_id": str(student_id),
+        "lesson_id": str(lesson_id),
+        "attempted": int(lesson.get("attempted", 0) or 0),
+        "correct": int(lesson.get("correct", 0) or 0),
+        "accuracy": float(lesson.get("accuracy", 0.0) or 0.0),
+        "difficulty": str(lesson.get("difficulty") or "normal"),
+        "strength_candidates": strengths,
+        "weakness_candidates": weaknesses,
+        "recent_mistakes": list(lesson.get("recent_mistakes", []) or []),
+        "last_practiced_at": lesson.get("last_practiced_at"),
+    }
+
+
+def _default_progress(student_id: str) -> Dict[str, Any]:
+    now = _now_iso()
+    return {"student_id": student_id, "created_at": now, "updated_at": now, "lessons": {}}
+
+
+def _default_lesson_progress() -> Dict[str, Any]:
+    return {
+        "attempted": 0,
+        "correct": 0,
+        "accuracy": 0.0,
+        "concept_stats": {},
+        "recent_mistakes": [],
+        "difficulty": "normal",
+        "last_practiced_at": None,
+    }
+
+
+def _update_concept_stats(lesson_progress: Dict[str, Any], concept: str, is_correct: bool) -> None:
+    concept_stats = lesson_progress.setdefault("concept_stats", {})
+    if not isinstance(concept_stats, dict):
+        concept_stats = {}
+        lesson_progress["concept_stats"] = concept_stats
+
+    entry = concept_stats.get(concept)
+    if not isinstance(entry, dict):
+        entry = {"attempted": 0, "correct": 0, "accuracy": 0.0}
+        concept_stats[concept] = entry
+
+    entry["attempted"] = int(entry.get("attempted", 0)) + 1
+    if is_correct:
+        entry["correct"] = int(entry.get("correct", 0)) + 1
+
+    attempted = int(entry.get("attempted", 0))
+    correct = int(entry.get("correct", 0))
+    entry["accuracy"] = (correct / attempted) if attempted > 0 else 0.0
+
+
+def _append_recent_mistake(lesson_progress: Dict[str, Any], concept: str) -> None:
+    mistakes = lesson_progress.get("recent_mistakes")
+    if not isinstance(mistakes, list):
+        mistakes = []
+        lesson_progress["recent_mistakes"] = mistakes
+
+    mistakes.append(concept)
+    # Keep it short.
+    if len(mistakes) > 10:
+        del mistakes[:-10]
+
+
+def _derive_strengths_weaknesses(concept_stats: Any) -> tuple[List[str], List[str]]:
+    if not isinstance(concept_stats, dict) or not concept_stats:
+        return ([], [])
+
+    strengths: List[str] = []
+    weaknesses: List[str] = []
+
+    for concept, stats in concept_stats.items():
+        if not isinstance(concept, str) or not concept.strip():
+            continue
         if not isinstance(stats, dict):
-            stats = _empty_lesson_stats()
-        return _summary_payload(lid, stats)
-
-    attempted = 0
-    correct = 0
-    merged_concepts: dict[str, dict[str, int]] = {}
-    recent: list[dict[str, Any]] = []
-    last_diff = "normal"
-    last_practiced = ""
-
-    for ls in lessons.values():
-        if not isinstance(ls, dict):
             continue
-        attempted += int(ls.get("attempted", 0))
-        correct += int(ls.get("correct", 0))
-        bc = ls.get("by_concept") or {}
-        if isinstance(bc, dict):
-            for cname, row in bc.items():
-                if not isinstance(row, dict):
-                    continue
-                m = merged_concepts.setdefault(
-                    cname, {"attempted": 0, "correct": 0}
-                )
-                m["attempted"] += int(row.get("attempted", 0))
-                m["correct"] += int(row.get("correct", 0))
-        rm = ls.get("recent_mistakes") or []
-        if isinstance(rm, list):
-            recent.extend([x for x in rm if isinstance(x, dict)])
-        last_diff = str(ls.get("last_difficulty") or last_diff)
-        lp = str(ls.get("last_practiced_at") or "")
-        if lp > last_practiced:
-            last_practiced = lp
+        attempted = int(stats.get("attempted", 0) or 0)
+        accuracy = float(stats.get("accuracy", 0.0) or 0.0)
 
-    recent.sort(key=lambda x: str(x.get("at") or ""), reverse=True)
-    recent = recent[:10]
-
-    acc = (correct / attempted) if attempted else 0.0
-    weak = _weakness_concepts(merged_concepts)
-
-    return {
-        "lesson_id": "",
-        "attempted": attempted,
-        "correct": correct,
-        "accuracy": round(acc, 3),
-        "by_concept": merged_concepts,
-        "recent_mistakes": recent,
-        "last_difficulty": last_diff,
-        "last_practiced_at": last_practiced,
-        "weakness_concepts": weak,
-    }
-
-
-def _weakness_concepts(by_concept: dict[str, Any]) -> list[str]:
-    scores: list[tuple[float, str]] = []
-    for name, row in by_concept.items():
-        if not isinstance(row, dict):
+        # Ignore tiny samples.
+        if attempted < 2:
             continue
-        att = int(row.get("attempted", 0))
-        cor = int(row.get("correct", 0))
-        if att < 1:
-            continue
-        rate = cor / att
-        scores.append((rate, str(name)))
-    scores.sort()
-    return [n for _, n in scores[:5]]
+
+        if accuracy >= 0.8:
+            strengths.append(concept)
+        elif accuracy <= 0.5:
+            weaknesses.append(concept)
+
+    # Keep concise.
+    return (strengths[:5], weaknesses[:5])
 
 
-def _summary_payload(lid: str, stats: dict[str, Any]) -> dict[str, Any]:
-    attempted = int(stats.get("attempted", 0))
-    correct = int(stats.get("correct", 0))
-    acc = (correct / attempted) if attempted else 0.0
-    bc = stats.get("by_concept") or {}
-    if not isinstance(bc, dict):
-        bc = {}
-    rm = stats.get("recent_mistakes") or []
-    if not isinstance(rm, list):
-        rm = []
-    weak = _weakness_concepts(bc)
-    return {
-        "lesson_id": lid,
-        "attempted": attempted,
-        "correct": correct,
-        "accuracy": round(acc, 3),
-        "by_concept": bc,
-        "recent_mistakes": rm[-10:],
-        "last_difficulty": str(stats.get("last_difficulty") or "normal"),
-        "last_practiced_at": str(stats.get("last_practiced_at") or ""),
-        "weakness_concepts": weak,
-    }
+def _progress_file_path(student_id: str) -> Path:
+    safe = _sanitize_student_id(student_id)
+    return Path(STUDENT_PROGRESS_DIR) / f"student_{safe}.json"
+
+
+def _sanitize_student_id(student_id: str) -> str:
+    s = str(student_id)
+    out = []
+    for ch in s:
+        if ch.isdigit():
+            out.append(ch)
+    return "".join(out) or "unknown"
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+

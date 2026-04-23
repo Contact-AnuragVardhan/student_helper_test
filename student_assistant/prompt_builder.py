@@ -1,203 +1,324 @@
-"""
-Build LLM prompts for each task. Prompts request JSON-only outputs suitable for parsing.
-"""
-
 import json
-from typing import Any
+from typing import Any, Dict, List, Optional
 
 
-def _json_only_rules() -> str:
-    return (
-        "Rules for your reply:\n"
-        "- Reply with valid JSON only.\n"
-        "- Do not use markdown, code fences, or backticks.\n"
-        "- Do not add any text before or after the JSON.\n"
-        "- Use simple English. Keep all strings short for WhatsApp.\n"
-    )
+def build_explanation_prompt(lesson: Dict[str, Any], student_state: Optional[Dict[str, Any]] = None) -> str:
+    lesson_context = _build_lesson_context(lesson)
+    student_context = _build_student_context(student_state)
 
-
-def _lesson_context_block(lesson: dict[str, Any]) -> str:
-    """Compact lesson grounding for prompts."""
-    payload = {
-        "lesson_id": lesson.get("lesson_id"),
-        "display_name": lesson.get("display_name"),
-        "grade": lesson.get("grade"),
-        "subject": lesson.get("subject"),
-        "topic": lesson.get("topic"),
-        "language": lesson.get("language"),
-        "summary": lesson.get("summary"),
-        "concepts": lesson.get("concepts"),
-        "examples": lesson.get("examples"),
-        "learning_objectives": lesson.get("learning_objectives"),
-        "local_context": lesson.get("local_context"),
+    schema = {
+        "title": "Fractions",
+        "explanation": "A fraction means part of a whole.",
+        "example": "If a roti is cut into 2 equal parts and you eat 1 part, that is 1/2.",
+        "check_question": "What does 1/2 mean?",
     }
-    return "Lesson context (JSON):\n" + json.dumps(
-        payload, ensure_ascii=False, indent=2
-    )
 
-
-def build_explanation_prompt(lesson: dict[str, Any]) -> str:
-    """Prompt for structured lesson explanation (schema in developer spec 11.1)."""
-    ctx = _lesson_context_block(lesson)
-    schema = (
-        "Return exactly one JSON object with these keys:\n"
-        '- "title" (string, short)\n'
-        '- "explanation" (string, 2-4 short sentences, child-friendly)\n'
-        '- "example" (string, one short real-life style example)\n'
-        '- "check_question" (string, one short question for the student)\n'
-    )
-    return (
-        "You are a friendly tutor. Explain this lesson for the student's grade.\n\n"
-        f"{ctx}\n\n"
-        f"{schema}\n"
-        f"{_json_only_rules()}"
+    return _join_lines(
+        [
+            _json_only_rules_block(),
+            "Task: Explain the lesson to the student in simple English.",
+            "Keep it short and WhatsApp-friendly (small phone screen).",
+            "Be age-appropriate for the lesson grade.",
+            "",
+            "Return JSON with exactly these keys: title, explanation, example, check_question.",
+            "Use short sentences.",
+            "",
+            "Lesson context:",
+            lesson_context,
+            "",
+            "Student context (optional):",
+            student_context,
+            "",
+            "Output JSON schema example (values are examples only):",
+            json.dumps(schema, ensure_ascii=False),
+        ]
     )
 
 
 def build_practice_prompt(
-    lesson: dict[str, Any],
+    lesson: Dict[str, Any],
     difficulty: str,
-    recent_performance: str | None = None,
+    student_state: Optional[Dict[str, Any]] = None,
+    num_questions: int = 2,
 ) -> str:
-    """
-    Prompt for 1-2 practice questions (schema 11.2).
-    difficulty: easy | normal | hard
-    """
-    ctx = _lesson_context_block(lesson)
-    perf = (
-        f"Recent performance notes:\n{recent_performance.strip()}\n\n"
-        if recent_performance and recent_performance.strip()
-        else ""
-    )
-    schema = (
-        "Return exactly one JSON object with a key \"questions\" whose value is an array.\n"
-        "Include 1 or 2 questions only.\n"
-        "Each question object must have:\n"
-        '- "question_id" (string, e.g. "q1")\n'
-        '- "question_text" (string, clear and short)\n'
-        '- "concept" (string, topic tag)\n'
-        f'- "difficulty" (string: "{difficulty}" or easy/normal/hard matching the request)\n'
-    )
-    return (
-        "You write short practice problems for chat (WhatsApp).\n"
-        f"Difficulty level for this batch: {difficulty}.\n"
-        "- easy: simpler numbers and wording, one-step where possible.\n"
-        "- normal: grade-level, as in the lesson.\n"
-        "- hard: a bit deeper or multi-step when appropriate.\n\n"
-        f"{ctx}\n\n"
-        f"{perf}"
-        f"{schema}\n"
-        f"{_json_only_rules()}"
+    lesson_context = _build_lesson_context(lesson)
+    student_context = _build_student_context(student_state)
+    num_questions = 1 if num_questions <= 1 else 2
+
+    schema = {
+        "questions": [
+            {
+                "question_id": "q1",
+                "question_text": "What is 1/2 of 8?",
+                "concept": "basic fractions",
+                "difficulty": "normal",
+            }
+        ]
+    }
+
+    return _join_lines(
+        [
+            _json_only_rules_block(),
+            "Task: Generate practice questions for the current lesson.",
+            f"Generate {num_questions} question(s).",
+            f"Difficulty: {difficulty}",
+            "",
+            "Difficulty guidance:",
+            "- easy: simpler numbers, simpler wording, direct questions",
+            "- normal: grade-appropriate practice",
+            "- hard: deeper reasoning, multi-step where appropriate",
+            "",
+            "Return JSON with this shape:",
+            "- top-level key: questions (array)",
+            "- each question has: question_id, question_text, concept, difficulty",
+            "question_id must be short like q1, q2.",
+            "question_text must be one message-friendly sentence.",
+            "",
+            "Lesson context:",
+            lesson_context,
+            "",
+            "Student context (optional):",
+            student_context,
+            "",
+            "Output JSON schema example (values are examples only):",
+            json.dumps(schema, ensure_ascii=False),
+        ]
     )
 
 
 def build_answer_evaluation_prompt(
-    lesson: dict[str, Any],
-    questions: list[dict[str, Any]],
+    lesson: Dict[str, Any],
+    questions: List[Dict[str, Any]],
     student_answer_text: str,
+    difficulty: str,
+    student_state: Optional[Dict[str, Any]] = None,
 ) -> str:
-    """Prompt for semantic evaluation (schema 11.3)."""
-    ctx = _lesson_context_block(lesson)
-    q_json = json.dumps(questions, ensure_ascii=False, indent=2)
-    schema = (
-        "Return exactly one JSON object with:\n"
-        '- "results": array of objects, one per question, each with:\n'
-        '  - "question_id" (string)\n'
-        "  - \"is_correct\" (boolean)\n"
-        '  - "score" (number: 1 if correct, 0 if not, or partial if you use 0-1)\n'
-        '  - "feedback" (string, very short)\n'
-        '  - "concept" (string)\n'
-        '  - "needs_followup" (boolean)\n'
-        '- "overall_feedback" (string, one short line)\n'
-        "Judge answers by meaning, not exact wording. Accept equivalent forms.\n"
-    )
-    return (
-        "You evaluate student answers for a tutor app.\n\n"
-        f"{ctx}\n\n"
-        "Questions (JSON):\n"
-        f"{q_json}\n\n"
-        "Student answer (may cover one or more questions in free text):\n"
-        f"{student_answer_text.strip()}\n\n"
-        f"{schema}\n"
-        f"{_json_only_rules()}"
+    lesson_context = _build_lesson_context(lesson)
+    student_context = _build_student_context(student_state)
+    question_block = _build_questions_context(questions)
+
+    schema = {
+        "results": [
+            {
+                "question_id": "q1",
+                "is_correct": True,
+                "score": 1,
+                "feedback": "Good job. 1/2 of 8 is 4.",
+                "concept": "basic fractions",
+                "needs_followup": False,
+            }
+        ],
+        "overall_feedback": "Nice work. Review how to write fractions.",
+    }
+
+    return _join_lines(
+        [
+            _json_only_rules_block(),
+            "Task: Evaluate the student's answer(s) semantically (not exact match only).",
+            "Keep feedback short and kind.",
+            f"Difficulty: {difficulty}",
+            "",
+            "Return JSON with keys: results, overall_feedback.",
+            "results is an array with one object per question_id.",
+            "Each result must include: question_id, is_correct, score (0 or 1), feedback, concept, needs_followup.",
+            "",
+            "Lesson context:",
+            lesson_context,
+            "",
+            "Questions to evaluate:",
+            question_block,
+            "",
+            "Student answer text (may include multiple answers):",
+            student_answer_text.strip(),
+            "",
+            "Student context (optional):",
+            student_context,
+            "",
+            "Output JSON schema example (values are examples only):",
+            json.dumps(schema, ensure_ascii=False),
+        ]
     )
 
 
 def build_hint_prompt(
-    lesson: dict[str, Any],
-    question_text: str,
+    lesson: Dict[str, Any],
+    question: Dict[str, Any],
     student_answer_text: str,
-    evaluation_feedback: str | None = None,
+    difficulty: str,
+    student_state: Optional[Dict[str, Any]] = None,
 ) -> str:
-    """Prompt for a short hint as structured JSON."""
-    ctx = _lesson_context_block(lesson)
-    fb = (
-        f"Prior feedback already given:\n{evaluation_feedback.strip()}\n\n"
-        if evaluation_feedback and evaluation_feedback.strip()
-        else ""
-    )
-    schema = (
-        "Return exactly one JSON object with:\n"
-        '- "hint_text" (string, one or two short sentences only)\n'
-        '- "encourage" (string, one short encouraging line)\n'
-        "Do not give the full answer. Nudge thinking only.\n"
-    )
-    return (
-        "The student is stuck or wrong. Give a tiny hint.\n\n"
-        f"{ctx}\n\n"
-        f"Question:\n{question_text.strip()}\n\n"
-        f"What they wrote:\n{student_answer_text.strip()}\n\n"
-        f"{fb}"
-        f"{schema}\n"
-        f"{_json_only_rules()}"
+    lesson_context = _build_lesson_context(lesson)
+    student_context = _build_student_context(student_state)
+
+    schema = {
+        "hint_text": "Think about how many equal parts make a whole, and what the top and bottom numbers mean.",
+    }
+
+    return _join_lines(
+        [
+            _json_only_rules_block(),
+            "Task: Give a short hint (not the full answer).",
+            "Keep it one or two short sentences, WhatsApp-friendly.",
+            f"Difficulty: {difficulty}",
+            "",
+            "Return JSON with exactly one key: hint_text.",
+            "",
+            "Lesson context:",
+            lesson_context,
+            "",
+            "Question:",
+            _safe_json(question),
+            "",
+            "Student answer text:",
+            student_answer_text.strip(),
+            "",
+            "Student context (optional):",
+            student_context,
+            "",
+            "Output JSON schema example (values are examples only):",
+            json.dumps(schema, ensure_ascii=False),
+        ]
     )
 
 
 def build_progress_summary_prompt(
-    lesson: dict[str, Any] | None,
-    progress_data: dict[str, Any],
+    lesson: Dict[str, Any],
+    progress_summary_data: Dict[str, Any],
+    student_state: Optional[Dict[str, Any]] = None,
 ) -> str:
-    """
-    Turn structured progress metrics into a short student-facing summary (schema 11.4).
-    progress_data should be deterministic stats from progress_tracker.
-    """
-    lesson_note = (
-        _lesson_context_block(lesson)
-        if lesson
-        else "No specific lesson context; summarize overall progress.\n"
-    )
-    pdata = json.dumps(progress_data, ensure_ascii=False, indent=2)
-    schema = (
-        "Return exactly one JSON object with:\n"
-        '- "summary_text" (string, 2-3 short sentences)\n'
-        '- "strengths" (array of short strings)\n'
-        '- "weaknesses" (array of short strings)\n'
-        '- "recommended_next_step" (string, one short line)\n'
-    )
-    return (
-        "You summarize learning progress for a student in WhatsApp.\n\n"
-        f"{lesson_note}\n"
-        "Progress data (JSON):\n"
-        f"{pdata}\n\n"
-        f"{schema}\n"
-        f"{_json_only_rules()}"
+    lesson_context = _build_lesson_context(lesson)
+    student_context = _build_student_context(student_state)
+
+    schema = {
+        "summary_text": "You are doing well on basic fractions but need more help with word problems.",
+        "strengths": ["basic fractions"],
+        "weaknesses": ["word problems"],
+        "recommended_next_step": "Try one more easy practice set.",
+    }
+
+    return _join_lines(
+        [
+            _json_only_rules_block(),
+            "Task: Write a short, student-facing progress summary in simple English.",
+            "Be encouraging and WhatsApp-friendly.",
+            "",
+            "Return JSON with keys: summary_text, strengths, weaknesses, recommended_next_step.",
+            "strengths and weaknesses must be short phrases in arrays.",
+            "",
+            "Lesson context:",
+            lesson_context,
+            "",
+            "Structured progress data (do not repeat all numbers; summarize):",
+            _safe_json(progress_summary_data),
+            "",
+            "Student context (optional):",
+            student_context,
+            "",
+            "Output JSON schema example (values are examples only):",
+            json.dumps(schema, ensure_ascii=False),
+        ]
     )
 
 
-def build_teacher_insight_prompt(class_or_cohort_data: dict[str, Any]) -> str:
-    """Prompt for teacher-facing insight (schema 11.5)."""
-    data = json.dumps(class_or_cohort_data, ensure_ascii=False, indent=2)
-    schema = (
-        "Return exactly one JSON object with:\n"
-        '- "teacher_summary" (string, 2-4 short sentences)\n'
-        '- "top_struggles" (array of short strings)\n'
-        '- "top_strengths" (array of short strings)\n'
-        '- "recommended_action" (string, one practical line for the teacher)\n'
+def build_teacher_insight_prompt(aggregate_progress_data: Dict[str, Any]) -> str:
+    schema = {
+        "teacher_summary": "Most students understand basic fractions but struggle with word problems.",
+        "top_struggles": ["word problems"],
+        "top_strengths": ["basic fractions"],
+        "recommended_action": "Reteach word problems using simple real-life examples.",
+    }
+
+    return _join_lines(
+        [
+            _json_only_rules_block(),
+            "Task: Write a teacher-facing insight summary based on structured aggregate progress data.",
+            "Keep it short and actionable.",
+            "",
+            "Return JSON with keys: teacher_summary, top_struggles, top_strengths, recommended_action.",
+            "top_struggles and top_strengths must be arrays of short phrases.",
+            "",
+            "Aggregate progress data:",
+            _safe_json(aggregate_progress_data),
+            "",
+            "Output JSON schema example (values are examples only):",
+            json.dumps(schema, ensure_ascii=False),
+        ]
     )
-    return (
-        "You help teachers understand class learning trends.\n\n"
-        "Aggregated data (JSON):\n"
-        f"{data}\n\n"
-        f"{schema}\n"
-        f"{_json_only_rules()}"
+
+
+def _json_only_rules_block() -> str:
+    return _join_lines(
+        [
+            "You are a helpful educational assistant.",
+            "IMPORTANT OUTPUT RULES:",
+            "- Return ONLY valid JSON.",
+            "- Do NOT include markdown.",
+            "- Do NOT include code fences.",
+            "- Do NOT include extra commentary outside the JSON.",
+            "- Use simple English.",
+            "- Keep outputs short and WhatsApp-friendly.",
+        ]
     )
+
+
+def _build_lesson_context(lesson: Dict[str, Any]) -> str:
+    allow_keys = [
+        "lesson_id",
+        "display_name",
+        "grade",
+        "subject",
+        "topic",
+        "language",
+        "summary",
+        "concepts",
+        "examples",
+        "learning_objectives",
+        "local_context",
+    ]
+    compact = {k: lesson.get(k) for k in allow_keys if k in lesson}
+    return _safe_json(compact)
+
+
+def _build_questions_context(questions: List[Dict[str, Any]]) -> str:
+    # Keep only the fields the LLM needs for evaluation.
+    cleaned: List[Dict[str, Any]] = []
+    for q in questions or []:
+        if not isinstance(q, dict):
+            continue
+        cleaned.append(
+            {
+                "question_id": q.get("question_id"),
+                "question_text": q.get("question_text"),
+                "concept": q.get("concept"),
+                "difficulty": q.get("difficulty"),
+            }
+        )
+    return _safe_json({"questions": cleaned})
+
+
+def _build_student_context(student_state: Optional[Dict[str, Any]]) -> str:
+    if not student_state or not isinstance(student_state, dict):
+        return "{}"
+
+    allow_keys = [
+        "student_id",
+        "difficulty",
+        "current_lesson_id",
+        "awaiting_answer",
+        "awaiting_lesson_selection",
+        "last_generated_questions",
+    ]
+    compact = {k: student_state.get(k) for k in allow_keys if k in student_state}
+    return _safe_json(compact)
+
+
+def _safe_json(data: Any) -> str:
+    try:
+        return json.dumps(data, ensure_ascii=False)
+    except TypeError:
+        return json.dumps(str(data), ensure_ascii=False)
+
+
+def _join_lines(lines: List[str]) -> str:
+    return "\n".join([line for line in lines if line is not None])
+

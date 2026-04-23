@@ -9,12 +9,17 @@
   "concepts": [
     "A fraction is part of a whole",
     "Numerator is the top number",
-    "Denominator is the bottom number"
+    "Denominator is the bottom number",
+    "Equivalent fractions represent the same value"
   ],
   "examples": [
     {
       "question": "If a roti is cut into 2 equal parts and you eat 1 part, what fraction did you eat?",
       "answer": "1/2"
+    },
+    {
+      "question": "What fraction is shaded if 3 parts out of 4 are shaded?",
+      "answer": "3/4"
     }
   ],
   "learning_objectives": [
