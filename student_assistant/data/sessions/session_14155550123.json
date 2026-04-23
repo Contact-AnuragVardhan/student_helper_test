@@ -1,0 +1,14 @@
+{
+  "student_id": "+14155550123",
+  "current_lesson_id": "grade_5_math_fractions",
+  "current_lesson_file": "grade_5_math_fractions.json",
+  "difficulty": "normal",
+  "menu_state": "main_menu",
+  "awaiting_lesson_selection": false,
+  "awaiting_answer": false,
+  "last_generated_questions": [],
+  "last_question_batch_id": null,
+  "last_explanation": "",
+  "started_at": "2026-04-23T18:12:30.927333+00:00",
+  "updated_at": "2026-04-23T18:12:30.964600+00:00"
+}

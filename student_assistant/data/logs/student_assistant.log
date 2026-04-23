@@ -1,0 +1,7 @@
+2026-04-23 11:12:30,927 INFO httpx HTTP Request: GET http://testserver/ "HTTP/1.1 200 OK"
+2026-04-23 11:12:30,927 INFO router incoming_message student_id=+14155550123 text=Hi
+2026-04-23 11:12:30,945 INFO httpx HTTP Request: POST http://testserver/test-message "HTTP/1.1 200 OK"
+2026-04-23 11:12:30,945 INFO router incoming_message student_id=+14155550123 text=1
+2026-04-23 11:12:30,964 INFO httpx HTTP Request: POST http://testserver/test-message "HTTP/1.1 200 OK"
+2026-04-23 11:12:30,964 INFO router incoming_message student_id=+14155550123 text=1
+2026-04-23 11:12:30,977 INFO httpx HTTP Request: POST http://testserver/test-message "HTTP/1.1 200 OK"
